@@ -10,7 +10,14 @@ const { QueryClient, QueryClientProvider } = await import('@tanstack/react-query
 const { check, finish } = checker('interaction')
 
 const tick = () => act(async () => { await new Promise(r => setTimeout(r, 0)) })
-const preview = sha => memoryPreview('f17e0001', sha)
+const preview = sha => {
+  const rec = memoryPreview('f17e0001', sha)
+  rec.ops[0].diff = `--- a/MEMORY.md\n+++ b/MEMORY.md\n@@ -1 +1 @@\n-old memory\n+sample ${sha}`
+  return rec
+}
+const diffLine = root => root.querySelector('[data-wr-diff-line="add"]')?.textContent
+const previewStatus = root => [...root.querySelectorAll('[role="status"]')]
+  .find(el => el.textContent === 'Refreshing preview…' && !el.closest('[aria-hidden="true"]'))
 const button = (root, label) => [...root.querySelectorAll('button')].find(b => b.textContent === label) || null
 const usable = b => Boolean(b) && !b.disabled
 
@@ -61,17 +68,21 @@ const click = async el => { await act(async () => { el.dispatchEvent(new window.
     s.closed === 0 && Boolean(button(s.host, 'Preview again')) && !usable(button(s.host, 'Approve')) && !usable(button(s.host, 'Reject')))
 
   await click(button(s.host, 'Preview again'))
-  check('refreshing: old preview still on screen (react-query keeps it)', s.host.textContent.includes('sample v1'))
-  check('refreshing: Approve and Reject disabled', !usable(button(s.host, 'Approve')) && !usable(button(s.host, 'Reject')),
+  check('refreshing: old diff still on screen', diffLine(s.host) === '+sample v1')
+  check('refreshing: Approve and Reject disabled', button(s.host, 'Approve')?.disabled && button(s.host, 'Reject')?.disabled,
     `${button(s.host, 'Approve')?.disabled} ${button(s.host, 'Reject')?.disabled}`)
-  check('refreshing: says it is loading the latest preview', s.host.textContent.includes('Loading the latest preview'))
+  const status = previewStatus(s.host)
+  check('refreshing: announces and shows “Refreshing preview…”', Boolean(status)
+    && [...s.host.querySelectorAll('[aria-hidden="true"]')].some(el => el.textContent === 'Refreshing preview…'))
   await click(button(s.host, 'Approve'))
   await click(button(s.host, 'Reject'))
   check('refreshing: clicks send no decision', s.posts.length === 1, `${s.posts.length} POSTs`)
 
   refresh.resolve(preview('v2'))
   await tick()
-  check('refreshed: new preview shown, Approve usable', s.host.textContent.includes('sample v2') && usable(button(s.host, 'Approve')))
+  check('refreshed: new diff shown, Approve usable', diffLine(s.host) === '+sample v2' && usable(button(s.host, 'Approve')))
+  check('refreshed: clears the refresh feedback', status?.isConnected && status.textContent === ''
+    && !s.host.textContent.includes('Refreshing preview…'))
   await click(button(s.host, 'Approve'))
   check('refreshed: the decision uses only the new expect', s.posts.length === 2 && s.posts[1].body.expect.record_sha256 === 'v2',
     JSON.stringify(s.posts.map(p => p.body.expect.record_sha256)))
@@ -83,7 +94,8 @@ const click = async el => { await act(async () => { el.dispatchEvent(new window.
 // ---- 2. a failed refresh leaves nothing to decide, and keeps a retry ----
 {
   const refresh = deferred()
-  const s = await mount([() => Promise.resolve(preview('v1')), () => refresh.promise, () => Promise.resolve(preview('v3'))],
+  const retry = deferred()
+  const s = await mount([() => Promise.resolve(preview('v1')), () => refresh.promise, () => retry.promise],
     n => (n === 1 ? { id: 'f17e0001', subsystem: 'memory', status: 'conflict', reason: 'changed since preview' }
       : { id: 'f17e0001', subsystem: 'memory', status: 'rejected' }))
   await click(button(s.host, 'Approve'))
@@ -94,6 +106,10 @@ const click = async el => { await act(async () => { el.dispatchEvent(new window.
   check('failed refresh: old preview not shown as current', !s.host.textContent.includes('sample v1'))
   check('failed refresh: Preview again still offered', usable(button(s.host, 'Preview again')))
   await click(button(s.host, 'Preview again'))
+  check('retry after failure: retains the cached diff without enabling decisions', diffLine(s.host) === '+sample v1'
+    && button(s.host, 'Approve')?.disabled && button(s.host, 'Reject')?.disabled)
+  await act(async () => retry.resolve(preview('v3')))
+  await tick()
   check('retry after failure: fresh preview actionable', s.host.textContent.includes('sample v3') && usable(button(s.host, 'Reject')))
   await click(button(s.host, 'Reject'))
   check('retry after failure: decision uses the fresh expect', s.posts.length === 2 && s.posts[1].body.expect.record_sha256 === 'v3')

@@ -13,16 +13,23 @@ function replaceOnce(text, from, to) {
 }
 
 // Append test-only exports to the copy so the shipped plugin keeps only its SDK entry point.
-export async function loadPluginCopy(name, { sdk, react = null, extra = '' }) {
+export async function loadPluginCopy(name, { sdk, react = null, extra = '', omitSdk = [] }) {
   const src = readFileSync(PLUGIN_SRC, 'utf8')
   const specifiers = [...src.matchAll(/^import .* from '([^']+)'$/gm)].map(m => m[1]).sort()
   if (JSON.stringify(specifiers) !== JSON.stringify(ALLOWED)) {
     throw new Error(`plugin imports ${specifiers.join(', ')}; only ${ALLOWED.join(', ')} are allowed`)
   }
-  let copy = replaceOnce(src, "from '@hermes/plugin-sdk'", `from '../${sdk}'`)
+  const generated = join(HERE, '.generated')
+  mkdirSync(generated, { recursive: true })
+  let sdkImport = `../${sdk}`
+  if (omitSdk.length) {
+    const exports = Object.keys(await import(`./${sdk}`)).filter(key => !omitSdk.includes(key))
+    sdkImport = `./sdk-for-${name}`
+    writeFileSync(join(generated, sdkImport), `export { ${exports.join(', ')} } from '../${sdk}'\n`)
+  }
+  let copy = replaceOnce(src, "from '@hermes/plugin-sdk'", `from '${sdkImport}'`)
   if (react) copy = replaceOnce(copy, "from 'react'\n", `from '../${react}'\n`)
-  mkdirSync(join(HERE, '.generated'), { recursive: true })
-  writeFileSync(join(HERE, '.generated', name), copy + extra)
+  writeFileSync(join(generated, name), copy + extra)
   return import(`./.generated/${name}`)
 }
 
