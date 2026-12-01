@@ -93,6 +93,10 @@ export function Button(props) {
   return jsx('button', { ...rest, type: 'button', disabled, 'data-slot': 'button', 'data-variant': variant, children })
 }
 
+export function GlyphSpinner({ ariaLabel = 'Loading' } = {}) {
+  return jsx('span', { 'aria-label': ariaLabel, role: 'status' })
+}
+
 export function Dialog({ open, children }) {
   return open ? children : null
 }

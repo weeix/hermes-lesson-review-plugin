@@ -194,6 +194,9 @@ const describe = el => (el === document.body ? 'body' : el ? `${el.tagName.toLow
   await openRow(rows(s.host)[0])
   await clickEl(button('Approve'))
   check('busy: the decision was sent', s.state.posts.length === 1)
+  const approving = button('Approving…')
+  check('approve click: only the approve button shows progress, and both actions stay disabled',
+    approving?.disabled && approving.querySelector('[aria-hidden="true"] [role="status"]') && button('Reject')?.disabled)
   await pressEscape()
   await pointerOutside()
   await clickEl(document.querySelector('[aria-label="Close dialog"]'))
@@ -201,6 +204,27 @@ const describe = el => (el === document.body ? 'body' : el ? `${el.tagName.toLow
   await act(async () => { reply.resolve(applied('aaaa0001')) })
   await settle()
   check('busy: the reply then closes it with a toast', !dialog() && globalThis.__WR_TOASTS__.length === 1)
+  await act(async () => s.root.unmount())
+}
+
+{
+  const reply = deferred()
+  const s = await mountPane({ decide: () => reply.promise })
+  await openRow(rows(s.host)[0])
+  await act(async () => {
+    dialog().dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Backspace', ctrlKey: true, bubbles: true, cancelable: true }))
+  })
+  await settle()
+  const rejecting = button('Rejecting…')
+  check('reject shortcut: only the reject button shows progress, and both actions stay disabled',
+    s.state.posts[0]?.endsWith('/reject') && rejecting?.disabled
+    && rejecting.querySelector('[aria-hidden="true"] [role="status"]') && button('Approve')?.disabled)
+  const announced = () => [...dialog().querySelectorAll('[role="status"]')].find(el => !el.closest('button'))?.textContent
+  check('reject shortcut: the pending action is announced outside the disabled button', announced() === 'Rejecting…')
+  await act(async () => { reply.reject(httpError(502, 'Bad Gateway')) })
+  await settle()
+  check('reject error: the dialog clears its progress and offers a fresh preview',
+    !button('Rejecting…') && !announced() && button('Reject')?.disabled && usable(button('Preview again')))
   await act(async () => s.root.unmount())
 }
 

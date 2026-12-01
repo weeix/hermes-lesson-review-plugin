@@ -1,8 +1,10 @@
 // Only @hermes/plugin-sdk, react and react/jsx-runtime may be imported; this file is not compiled,
 // so it uses jsx()/jsxs() instead of JSX syntax.
-import { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, KEYBINDS_AREA, PALETTE_AREA, PANES_AREA, STATUSBAR_AREAS, gatewayActivationEpoch, host, useGatewayActivationEpoch, useQuery, useQueryClient, useValue } from '@hermes/plugin-sdk'
+import * as sdk from '@hermes/plugin-sdk'
 import { useEffect, useRef, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
+
+const { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, GlyphSpinner, KEYBINDS_AREA, PALETTE_AREA, PANES_AREA, STATUSBAR_AREAS, gatewayActivationEpoch, host, useGatewayActivationEpoch, useQuery, useQueryClient, useValue } = sdk
 
 const PLUGIN = 'lesson-review'
 const PANE_ID = `${PLUGIN}:pane`
@@ -317,7 +319,7 @@ function OpView({ op }) {
 // Approve / Reject: real `disabled` attribute, visibly dimmed, not-allowed cursor. The wrapper span owns the
 // title and the cursor (see ReviewFooter): a disabled button has pointer-events: none, so its own title never shows.
 const DECISION_TITLE = 'Decisions are turned off for this profile (read-only).'
-function decisionButton(label, reason, onClick) {
+function decisionButton(label, reason, onClick, progress) {
   return jsx('span', {
     title: reason || undefined,
     style: { cursor: reason ? 'not-allowed' : undefined, display: 'inline-flex' },
@@ -326,7 +328,10 @@ function decisionButton(label, reason, onClick) {
       disabled: Boolean(reason),
       onClick,
       style: reason ? { opacity: 0.45, cursor: 'not-allowed' } : undefined,
-      children: label
+      children: progress ? [
+        GlyphSpinner ? jsx('span', { 'aria-hidden': true, className: 'inline-flex', children: jsx(GlyphSpinner, {}) }, 'spinner') : null,
+        progress
+      ] : label
     })
   })
 }
@@ -428,6 +433,8 @@ function Notice({ ctx, notice }) {
 
 function ReviewFooter({ ctx, rec, decision, retry, onApprove, onReject, onClose, onPreviewAgain }) {
   const gate = rec ? decisionGate(rec, decision) : null
+  const approving = decision.busy === 'approve' ? 'Approving…' : ''
+  const rejecting = decision.busy === 'reject' ? 'Rejecting…' : ''
   return jsxs('div', {
     className: 'flex flex-col gap-2 px-4 py-3',
     style: RULE,
@@ -435,11 +442,12 @@ function ReviewFooter({ ctx, rec, decision, retry, onApprove, onReject, onClose,
       decision.notice ? jsx(Notice, { ctx, notice: decision.notice }) : null,
       rec && !rec.decisions_enabled ? jsx('div', { className: 'text-[0.6875rem]', style: MUTED, children: DECISION_TITLE }) : null,
       decision.refreshing ? jsx('div', { role: 'status', className: 'text-[0.6875rem]', style: MUTED, children: 'Loading the latest preview…' }) : null,
+      jsx('div', { role: 'status', className: 'sr-only', children: approving || rejecting }),
       jsxs('div', {
         className: 'flex flex-wrap items-center gap-2',
         children: [
-          gate ? decisionButton('Approve', gate.approve, onApprove) : null,
-          gate ? decisionButton('Reject', gate.reject, onReject) : null,
+          gate ? decisionButton('Approve', gate.approve, onApprove, approving) : null,
+          gate ? decisionButton('Reject', gate.reject, onReject, rejecting) : null,
           (decision.stale || retry) && !decision.busy && !decision.refreshing
             ? jsx(Button, { variant: 'secondary', onClick: onPreviewAgain, children: 'Preview again' })
             : null,
@@ -517,7 +525,7 @@ function ReviewDialog({ ctx, profile, activation, connectionId, selected, refres
     if (!rec || inFlight.current || refreshing.current || !sameConnection()) return
     if (decisionGate(rec, view)[verb]) return
     inFlight.current = true
-    setDecision({ ...IDLE, busy: true })
+    setDecision({ ...IDLE, busy: verb })
     let outcome
     try {
       const result = await postDecision(ctx, selected, verb, rec.expect)
