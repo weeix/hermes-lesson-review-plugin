@@ -97,6 +97,10 @@ export function GlyphSpinner({ ariaLabel = 'Loading' } = {}) {
   return jsx('span', { 'aria-label': ariaLabel, role: 'status' })
 }
 
+export function Skeleton(props) {
+  return jsx('div', { 'data-slot': 'skeleton', ...props })
+}
+
 export function Dialog({ open, children }) {
   return open ? children : null
 }

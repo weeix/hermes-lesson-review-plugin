@@ -2,7 +2,7 @@
 // so it uses jsx()/jsxs() instead of JSX syntax.
 import * as sdk from '@hermes/plugin-sdk'
 import { useEffect, useRef, useState } from 'react'
-import { jsx, jsxs } from 'react/jsx-runtime'
+import { Fragment, jsx, jsxs } from 'react/jsx-runtime'
 
 const { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, GlyphSpinner, KEYBINDS_AREA, PALETTE_AREA, PANES_AREA, STATUSBAR_AREAS, gatewayActivationEpoch, host, useGatewayActivationEpoch, useQuery, useQueryClient, useValue } = sdk
 
@@ -95,6 +95,23 @@ function describeFailure(error) {
 
 function Chip({ children, title }) {
   return jsx('span', { className: CHIP, style: { ...BORDER, ...MUTED }, title, children })
+}
+
+function LoadingStatus({ text, spinner = false, centered = false }) {
+  const [announce, setAnnounce] = useState(false)
+  // Mount an empty live region before announcing the first load.
+  useEffect(() => { setAnnounce(true) }, [])
+  return jsxs(Fragment, {
+    children: [
+      jsx('span', { role: 'status', className: 'sr-only', children: announce ? text : '' }),
+      text ? jsxs('div', {
+        'aria-hidden': 'true',
+        className: `flex items-center gap-1.5 text-[0.75rem]${centered ? ' flex-col py-2 text-center' : ''}`,
+        style: MUTED,
+        children: [spinner && GlyphSpinner ? jsx(GlyphSpinner, {}) : null, text]
+      }) : null
+    ]
+  })
 }
 
 function Gates({ gates }) {
@@ -441,7 +458,6 @@ function ReviewFooter({ ctx, rec, decision, retry, onApprove, onReject, onClose,
     children: [
       decision.notice ? jsx(Notice, { ctx, notice: decision.notice }) : null,
       rec && !rec.decisions_enabled ? jsx('div', { className: 'text-[0.6875rem]', style: MUTED, children: DECISION_TITLE }) : null,
-      decision.refreshing ? jsx('div', { role: 'status', className: 'text-[0.6875rem]', style: MUTED, children: 'Loading the latest preview…' }) : null,
       jsx('div', { role: 'status', className: 'sr-only', children: approving || rejecting }),
       jsxs('div', {
         className: 'flex flex-wrap items-center gap-2',
@@ -512,10 +528,11 @@ function ReviewDialog({ ctx, profile, activation, connectionId, selected, refres
     queryFn: () => fetchPreview(ctx, selected),
     retry: retryOnce
   })
-  // While any refetch runs, react-query still returns the previous preview (isPending false); decisions wait
-  // for the new one. A failed refetch is isError, so the old preview is never actionable after it.
-  const rec = preview.isPending || preview.isError ? null : preview.data
   const view = { ...decision, refreshing: decision.refreshing || preview.isFetching === true }
+  const firstLoad = preview.isPending && !decision.refreshing
+  const loadingText = firstLoad ? 'Loading preview…' : view.refreshing ? 'Refreshing preview…' : ''
+  // Cached content stays readable during a refetch, but only a fresh reply can unlock decisions.
+  const rec = !preview.isError || view.refreshing ? preview.data : null
   const retry = preview.isError
   const sameConnection = () => isConnection({ profile, activation, connectionId })
   // Radix sends Esc, the X and an outside click here too (onOpenChange), so all are ignored while busy.
@@ -557,10 +574,10 @@ function ReviewDialog({ ctx, profile, activation, connectionId, selected, refres
     }
   }
 
-  let body
-  if (preview.isPending) {
-    body = jsx('div', { className: 'text-[0.75rem]', style: MUTED, children: 'Loading record…' })
-  } else if (preview.isError) {
+  let body = null
+  if (rec) {
+    body = jsx(ReviewBody, { ctx, rec, fallbackCreatedAt: selected.created_at })
+  } else if (preview.isError && !view.refreshing) {
     const failed = describeFailure(preview.error)
     body = failed.gone
       ? jsx('div', {
@@ -575,8 +592,6 @@ function ReviewDialog({ ctx, profile, activation, connectionId, selected, refres
           jsx(CopyChip, { ctx, text: formatErrorCopy(failed), label: 'Copy error', kind: 'error' })
         ]
       })
-  } else {
-    body = jsx(ReviewBody, { ctx, rec: preview.data, fallbackCreatedAt: selected.created_at })
   }
 
   // A chord still held from opening the row must not approve once the preview lands.
@@ -632,6 +647,7 @@ function ReviewDialog({ ctx, profile, activation, connectionId, selected, refres
             })
           ]
         }),
+        jsx(LoadingStatus, { text: loadingText, spinner: firstLoad }),
         body
       ]
     })
@@ -888,8 +904,9 @@ const MOVED = 'The list is out of date: Hermes now answers for another profile. 
 // `gone` (no longer pending), `review` (now needs review: the banner, not this list), `failed` (still
 // pending). `halted`: why the run stopped early; null when it went through the list. null overall: the
 // connection changed or the pane closed.
-async function runBulkReject(ctx, targets, scope, stillHere) {
+async function runBulkReject(ctx, targets, scope, stillHere, onProcessed) {
   const tally = { rejected: 0, approved: 0, gone: 0, review: 0, failed: 0, halted: null }
+  let processed = 0
   // A decision reply, or a preview of a write that is no longer pending (200, no `expect`).
   const settled = reply => {
     const status = reply?.status
@@ -922,6 +939,8 @@ async function runBulkReject(ctx, targets, scope, stillHere) {
       if (status === 404 && /no such pending write/i.test(errorText(error))) tally.gone++
       else if (status === 404 || BULK_HALT.has(status)) return { ...tally, halted: describeFailure(error).text }
       else tally.failed++
+    } finally {
+      if (stillHere()) onProcessed(++processed)
     }
   }
   return tally
@@ -943,7 +962,8 @@ function bulkSummary(total, tally) {
   return { done, toast: { kind: warn ? 'warning' : 'info', message: parts.join(' ') } }
 }
 
-function BulkBar({ pageCount, checkedCount, allChecked, busy, decisionsOff, onSelectAll, onReject, onDone }) {
+function BulkBar({ pageCount, checkedCount, allChecked, progress, decisionsOff, onSelectAll, onReject, onDone }) {
+  const busy = Boolean(progress)
   const rejectReason = decisionsOff
     ? DECISION_TITLE
     : busy
@@ -966,7 +986,11 @@ function BulkBar({ pageCount, checkedCount, allChecked, busy, decisionsOff, onSe
           children: allChecked ? 'Clear' : 'All on page'
         })
         : null,
-      jsx('span', { style: MUTED, children: busy ? 'Rejecting…' : `${checkedCount} selected` }),
+      jsx('span', {
+        role: 'status',
+        style: MUTED,
+        children: progress ? `Rejecting… ${progress.processed} of ${progress.total} processed` : `${checkedCount} selected`
+      }, 'progress'),
       jsxs('div', {
         className: 'ml-auto flex items-center gap-1.5',
         children: [
@@ -984,7 +1008,8 @@ function ScopedPane({ ctx, profile, activation, connectionId }) {
   const [selected, setSelected] = useState(null)
   const [selecting, setSelecting] = useState(false)
   const [checked, setChecked] = useState([])
-  const [bulkBusy, setBulkBusy] = useState(false)
+  const [bulkProgress, setBulkProgress] = useState(false)
+  const bulkBusy = Boolean(bulkProgress)
   const bulkInFlight = useRef(false)
   const refocusAfterSelect = useRef(false)
   // Where keyboard focus goes when the dialog closes: the row that opened it, or after a decision removed
@@ -993,6 +1018,7 @@ function ScopedPane({ ctx, profile, activation, connectionId }) {
   const opener = useRef(null)
   const conn = { profile, activation, connectionId }
   const { list, failed, data } = usePendingList(ctx, conn, filter, page)
+  const loading = list.isPending && !data
   const queryClient = useQueryClient()
   // After a decision every cached list page of this connection is out of date, not only the one shown
   // (the badge's, other filters', other pages').
@@ -1041,21 +1067,23 @@ function ScopedPane({ ctx, profile, activation, connectionId }) {
     if (bulkInFlight.current || visibleChecked.length === 0 || decisionsOff || !sameConnection()) return
     const targets = items.filter(item => visibleChecked.includes(itemKey(item)))
     bulkInFlight.current = true
-    setBulkBusy(true)
+    const total = targets.length
+    const reportProgress = processed => setBulkProgress({ processed, total })
+    reportProgress(0)
     // The Reject button and the rows are disabled while the run goes, and the bar may unmount after it:
     // hold focus on the pane so it does not drop to the page.
     paneRef.current?.focus()
     let tally = null
     try {
-      tally = await runBulkReject(ctx, targets, data.scope, () => mounted.current && sameConnection())
+      tally = await runBulkReject(ctx, targets, data.scope, () => mounted.current && sameConnection(), reportProgress)
     } finally {
       bulkInFlight.current = false
-      if (sameConnection()) setBulkBusy(false)
+      if (mounted.current && sameConnection()) setBulkProgress(false)
     }
     if (!tally || !mounted.current || !sameConnection()) return
     refreshLists()
     setChecked([])
-    const { done, toast } = bulkSummary(targets.length, tally)
+    const { done, toast } = bulkSummary(total, tally)
     if (done) setSelecting(false)
     host.notify(toast)
   }
@@ -1079,7 +1107,7 @@ function ScopedPane({ ctx, profile, activation, connectionId }) {
     ;(target || pane).focus()
   }
 
-  let body
+  let body = null
   if (failed) {
     body = jsxs('div', {
       className: 'flex flex-col items-start gap-2 text-[0.75rem]',
@@ -1094,11 +1122,9 @@ function ScopedPane({ ctx, profile, activation, connectionId }) {
         })
       ]
     })
-  } else if (list.isPending) {
-    body = jsx('div', { className: 'text-[0.75rem]', style: MUTED, children: 'Loading pending writes…' })
-  } else if (items.length === 0) {
+  } else if (!loading && items.length === 0) {
     body = jsx('div', { className: 'text-[0.75rem]', style: MUTED, children: 'No pending writes in this profile.' })
-  } else {
+  } else if (!loading) {
     body = jsx('div', {
       className: 'flex flex-col gap-1',
       onKeyDown: event => {
@@ -1185,15 +1211,6 @@ function ScopedPane({ ctx, profile, activation, connectionId }) {
           jsx(Chip, { title: 'Profile this pane reads', children: profile || 'default' })
         ]
       }),
-      data
-        ? jsx('div', {
-          className: 'text-[0.6875rem]',
-          style: MUTED,
-          children: `memory ${data.counts.memory} · skills ${data.counts.skills}`
-        })
-        : null,
-      data ? jsx(Gates, { gates: data.gates }) : null,
-      needsReview ? jsx(NeedsReviewBanner, { counts: needsReview, conn }) : null,
       jsxs('div', {
         className: 'flex items-center gap-1',
         children: [
@@ -1221,18 +1238,28 @@ function ScopedPane({ ctx, profile, activation, connectionId }) {
             : null
         ].filter(Boolean)
       }),
-      selecting && !failed && !list.isPending
+      data
+        ? jsx('div', {
+          className: 'text-[0.6875rem]',
+          style: MUTED,
+          children: `memory ${data.counts.memory} · skills ${data.counts.skills}`
+        })
+        : null,
+      data ? jsx(Gates, { gates: data.gates }) : null,
+      needsReview ? jsx(NeedsReviewBanner, { counts: needsReview, conn }) : null,
+      selecting && (bulkBusy || (!failed && !loading))
         ? jsx(BulkBar, {
           pageCount: pageKeys.length,
           checkedCount: visibleChecked.length,
           allChecked,
-          busy: bulkBusy,
+          progress: bulkProgress,
           decisionsOff,
           onSelectAll: () => setChecked(allChecked ? [] : pageKeys),
           onReject: rejectSelected,
           onDone: exitSelecting
-        })
+        }, 'bulk-bar')
         : null,
+      jsx(LoadingStatus, { text: loading ? 'Loading pending writes…' : '', spinner: true, centered: true }, 'list-loading'),
       body,
       data && data.total > data.page_size
         ? jsx(Pager, { data, disabled: bulkBusy, setPage: p => { if (!bulkBusy) { setChecked([]); setPage(p) } } })

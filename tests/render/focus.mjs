@@ -33,7 +33,7 @@ const applied = id => ({ id, subsystem: 'memory', status: 'applied' })
 // `wrap(paneElement)` places the pane inside host markup.
 async function mountPane({ writeClipboard = async () => true, decide = applied, items = ITEMS, listError = null, decisionsEnabled = true, previewOf = null,
   needsReview = NO_REVIEW, sessionId = null, storedSessionId = null, sessionProfile = undefined, sessionOwner = undefined, draft = '', setDraftOk = true,
-  withBadge = false, withPane = true, wrap = null } = {}) {
+  withBadge = false, withPane = true, wrap = null, beforeList = null, loadedPlugin = plugin } = {}) {
   globalThis.__WR_PROFILE__ = 'default'
   globalThis.__WR_ACTIVATION__ = 1
   globalThis.__WR_CONNECTION__ = 'local'
@@ -67,7 +67,7 @@ async function mountPane({ writeClipboard = async () => true, decide = applied, 
         state.listPaths.push(path)
         if (state.listError) return Promise.reject(state.listError)
         const page = Number(new URLSearchParams(path.split('?')[1]).get('page') || 1)
-        return Promise.resolve({ ...listOf(state.items, page, decisionsEnabled, needsReview), scope: state.scope })
+        return Promise.resolve(beforeList?.()).then(() => ({ ...listOf(state.items, page, decisionsEnabled, needsReview), scope: state.scope }))
       }
       state.previews.push(path)
       const id = path.split('/')[3]
@@ -75,7 +75,7 @@ async function mountPane({ writeClipboard = async () => true, decide = applied, 
     }
   }
   const contributions = []
-  plugin.register({ ...ctx, register: c => contributions.push(c) })
+  loadedPlugin.register({ ...ctx, register: c => contributions.push(c) })
   const pane = contributions.find(c => c.area === 'panes')
   const client = new QueryClient({ defaultOptions: { queries: { refetchOnWindowFocus: false, staleTime: 60_000 } } })
   const host = document.createElement('div')
@@ -219,7 +219,7 @@ const describe = el => (el === document.body ? 'body' : el ? `${el.tagName.toLow
   check('reject shortcut: only the reject button shows progress, and both actions stay disabled',
     s.state.posts[0]?.endsWith('/reject') && rejecting?.disabled
     && rejecting.querySelector('[aria-hidden="true"] [role="status"]') && button('Approve')?.disabled)
-  const announced = () => [...dialog().querySelectorAll('[role="status"]')].find(el => !el.closest('button'))?.textContent
+  const announced = () => [...dialog().querySelectorAll('[role="status"]')].find(el => !el.closest('button, [data-slot="dialog-body"]'))?.textContent
   check('reject shortcut: the pending action is announced outside the disabled button', announced() === 'Rejecting…')
   await act(async () => { reply.reject(httpError(502, 'Bad Gateway')) })
   await settle()
@@ -731,16 +731,22 @@ globalThis.__WR_PANE_VISIBLE__ = undefined
   await act(async () => s.root.unmount())
 }
 
-// ---- 21. Mod+Enter before the preview arrives, or while the gate is shut, approves nothing ----
+// ---- 21. first preview feedback and Mod+Enter gating before the preview arrives or while the gate is shut ----
 {
   const gate = deferred()
   const s = await mountPane({ previewOf: id => gate.promise.then(() => memoryPreview(id)) })
   await openRow(rows(s.host)[0])
+  const spinner = dialog().querySelector('[role="status"][aria-label="Loading"]')
+  const status = [...dialog().querySelectorAll('[role="status"]')].find(el => el.textContent === 'Loading preview…')
+  check('first preview: visible text beside the SDK spinner, with one accessible status', Boolean(status)
+    && !status.closest('[aria-hidden="true"]') && spinner?.closest('[aria-hidden="true"]')?.textContent.includes('Loading preview…'))
   await act(async () => {
     dialog().dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }))
   })
   await act(async () => { gate.resolve() })
   await settle()
+  check('ready preview: clears the loading text and removes the spinner', status?.isConnected && status.textContent === ''
+    && !spinner?.isConnected && !dialog().textContent.includes('Loading preview…'))
   check('Ctrl+Enter while the preview loads: nothing sent, now or once it lands',
     s.state.posts.length === 0 && Boolean(dialog()) && usable(button('Approve')))
   await act(async () => s.root.unmount())
@@ -965,6 +971,117 @@ async function touchHold(el) {
     await touchHold(target || dialog())
     check(`touch hold on ${name}: the pane menu stays shut`, Boolean(target) && menuOpens === before, `${Boolean(target)} ${menuOpens - before}`)
   }
+  await act(async () => s.root.unmount())
+}
+
+// ---- 27. loading an empty cache, then refetching with rows already on screen ----
+{
+  let request = deferred()
+  const s = await mountPane({ beforeList: () => request.promise })
+  const status = [...s.host.querySelectorAll('[role="status"]')].find(el => el.textContent === 'Loading pending writes…')
+  const spinner = s.host.querySelector('[role="status"][aria-label="Loading"]')
+  check('first list load: announces text and renders a decorative spinner instead of skeleton rows', Boolean(status)
+    && !status.closest('[aria-hidden="true"]') && spinner?.closest('[aria-hidden="true"]')?.textContent.includes('Loading pending writes…')
+    && !s.host.querySelector('[data-slot="skeleton"]') && rows(s.host).length === 0)
+  const filters = ['All', 'Memory', 'Skills'].map(button)
+  check('first list load: filters are usable but counts, approval status, and Select are not shown', filters.every(usable)
+    && !button('Select') && !s.host.textContent.includes('memory 0') && !s.host.textContent.includes('write_approval:'))
+  await act(async () => request.resolve())
+  await settle()
+  const firstRows = rows(s.host)
+  check('loaded list: rows replace the spinner and clear the loading status', firstRows.length === ITEMS.length
+    && spinner && !spinner.isConnected && status?.isConnected && status.textContent === '')
+  const belowFilters = [...s.host.firstElementChild.children].slice(2)
+  check('loaded list: the same filters stay under the title, ahead of the confirmed counts and gate status',
+    filters.every(el => s.host.firstElementChild.children[1]?.contains(el))
+    && belowFilters[0]?.textContent === 'memory 3 · skills 0' && belowFilters[1]?.textContent === 'write_approval: memory on · skills on')
+
+  request = deferred()
+  let poll
+  await act(async () => { poll = s.client.refetchQueries({ queryKey: ['lesson-review', 'pending'] }) })
+  await settle()
+  check('background list refresh: keeps the same rows and does not show loading feedback', s.state.listReads === 2
+    && JSON.stringify(rows(s.host).map(el => el.dataset.wrRow)) === JSON.stringify(firstRows.map(el => el.dataset.wrRow))
+    && firstRows.every(el => el.isConnected) && s.host.textContent.includes('memory 3 · skills 0') && !s.host.textContent.includes('Loading pending writes…'))
+  await act(async () => { request.resolve(); await poll })
+  await act(async () => s.root.unmount())
+}
+
+{
+  const request = deferred()
+  const s = await mountPane({ items: [], beforeList: () => request.promise })
+  await clickEl(button('Skills'))
+  check('loading an uncached list: changing the filter starts its own request',
+    s.state.listPaths.at(-1) === '/pending?kind=skills&page=1' && s.host.textContent.includes('Loading pending writes…'))
+  await act(async () => request.resolve())
+  await settle()
+  check('confirmed empty list: shows real zeros and the empty state, not the loader or Select',
+    s.host.textContent.includes('memory 0 · skills 0') && s.host.textContent.includes('No pending writes in this profile.')
+    && !s.host.textContent.includes('Loading pending writes…') && !button('Select'))
+  await act(async () => s.root.unmount())
+}
+
+// ---- 28. bulk progress counts completed attempts, not rejections or the current selection ----
+{
+  const ids = ['aaaa0001', 'bbbb0002', 'cccc0003', 'dddd0004']
+  const [blocked, gone, rejected, halt] = ids.map(() => deferred())
+  const s = await mountPane({
+    items: memoryItems(ids),
+    previewOf: id => id === ids[1] ? gone.promise : id === ids[3] ? halt.promise : preview(id),
+    decide: id => id === ids[0] ? blocked.promise : rejected.promise
+  })
+  await selectAllAndReject(s, ids.length)
+  const progress = s.host.querySelector('[data-wr-bulk-bar] [role="status"]')
+  const readProgress = () => progress?.isConnected && progress.textContent
+  check('bulk progress starts at 0 of 4 while the first POST waits', s.state.posts.length === 1 && readProgress() === 'Rejecting… 0 of 4 processed')
+
+  await act(async () => { blocked.reject(httpError(409, '{"detail":"store refused"}')) })
+  await settle()
+  check('bulk progress counts a failed rejection', s.state.previews.length === 2 && readProgress() === 'Rejecting… 1 of 4 processed')
+
+  await act(async () => { gone.reject(httpError(404, '{"detail":"no such pending write"}')) })
+  await settle()
+  check('bulk progress counts a gone row that needed no POST', s.state.posts.length === 2 && readProgress() === 'Rejecting… 2 of 4 processed')
+
+  await act(async () => { rejected.resolve(rejectReply(ids[2], 'rejected')) })
+  await settle()
+  await pollList(s)
+  check('bulk progress retains the original total after a list refresh removes a selected row',
+    rows(s.host).length === 3 && s.state.previews.length === 4 && readProgress() === 'Rejecting… 3 of 4 processed')
+
+  s.state.listError = httpError(409, '{"detail":"store refused"}')
+  await pollList(s)
+  check('bulk progress remains announced if the background list refresh fails', s.host.textContent.includes('Hermes could not access')
+    && readProgress() === 'Rejecting… 3 of 4 processed')
+  s.state.listError = null
+
+  await act(async () => { halt.reject(decisionsDisabledError()) })
+  await settle()
+  const summary = toasts().at(-1)?.message
+  const idle = s.host.querySelector('[data-wr-bulk-bar] [role="status"]')?.textContent
+  check('bulk halt clears progress and reports the original outcome summary', idle === '0 selected'
+    && summary === 'Decisions are turned off for this profile (read-only). Rejected 1 of 4 before stopping. 1 was no longer pending. 1 could not be rejected.', `${idle} / ${summary}`)
+  await act(async () => s.root.unmount())
+}
+
+// ---- 29. older SDKs may omit GlyphSpinner ----
+{
+  const { default: loadedPlugin } = await loadPluginCopy('plugin-without-GlyphSpinner.mjs', { sdk: 'sdk-radix.mjs', omitSdk: ['GlyphSpinner'] })
+  const pendingList = deferred()
+  const pendingPreview = deferred()
+  const s = await mountPane({ loadedPlugin, beforeList: () => pendingList.promise, previewOf: () => pendingPreview.promise })
+  const hasStatus = (root, message) => [...root.querySelectorAll('[role="status"]')].some(el => el.textContent === message && !el.closest('[aria-hidden="true"]'))
+  const hasVisibleText = (root, message) => [...root.querySelectorAll('[aria-hidden="true"]')].some(el => el.textContent === message)
+  check('SDK without GlyphSpinner: list loading still has visible text and a status', hasStatus(s.host, 'Loading pending writes…')
+    && hasVisibleText(s.host, 'Loading pending writes…') && !s.host.querySelector('[role="status"][aria-label="Loading"], [data-slot="skeleton"]'))
+
+  await act(async () => { pendingList.resolve() })
+  await settle()
+  await openRow(rows(s.host)[0])
+  const previewDialog = dialog()
+  const previewSpinner = previewDialog.querySelector('[role="status"][aria-label="Loading"]')
+  check('SDK without GlyphSpinner: preview loading still has visible text and a status', hasStatus(previewDialog, 'Loading preview…')
+    && hasVisibleText(previewDialog, 'Loading preview…') && !previewSpinner)
   await act(async () => s.root.unmount())
 }
 

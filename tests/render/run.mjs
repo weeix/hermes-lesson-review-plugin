@@ -491,7 +491,7 @@ for (const [name, outcome, toast] of TOASTS) {
 {
   const { paneHtml } = renderScenario(new Map([...okQueries().entries(), [singleKey, { pending: true }]]), { kind: 'memory', id: memSingle.id })
   const dlg = inDialog(paneHtml)
-  check('dialog loading: Loading record…, Close only', dlg.includes('Loading record…') && buttonTag(dlg, 'Approve') === '' && buttonTag(dlg, 'Reject') === '' && buttonTag(dlg, 'Close') !== '')
+  check('dialog loading: Close is available, no decisions', buttonTag(dlg, 'Approve') === '' && buttonTag(dlg, 'Reject') === '' && buttonTag(dlg, 'Close') !== '')
 }
 
 // ---- 8. needs-review banner: the count and how to close them, with no decision controls ----
