@@ -978,15 +978,23 @@ async function touchHold(el) {
 {
   let request = deferred()
   const s = await mountPane({ beforeList: () => request.promise })
-  const skeletons = () => [...s.host.querySelectorAll('[data-slot="skeleton"]')]
   const status = [...s.host.querySelectorAll('[role="status"]')].find(el => el.textContent === 'Loading pending writes…')
-  check('first list load: a text status and decorative skeletons, not clickable rows', Boolean(status)
-    && skeletons().length >= 3 && skeletons().every(el => el.closest('[aria-hidden="true"]')) && rows(s.host).length === 0)
+  const spinner = s.host.querySelector('[role="status"][aria-label="Loading"]')
+  check('first list load: announces text and renders a decorative spinner instead of skeleton rows', Boolean(status)
+    && !status.closest('[aria-hidden="true"]') && spinner?.closest('[aria-hidden="true"]')?.textContent.includes('Loading pending writes…')
+    && !s.host.querySelector('[data-slot="skeleton"]') && rows(s.host).length === 0)
+  const filters = ['All', 'Memory', 'Skills'].map(button)
+  check('first list load: filters are usable but counts, approval status, and Select are not shown', filters.every(usable)
+    && !button('Select') && !s.host.textContent.includes('memory 0') && !s.host.textContent.includes('write_approval:'))
   await act(async () => request.resolve())
   await settle()
   const firstRows = rows(s.host)
-  check('loaded list: rows replace the skeletons and clear the loading status', firstRows.length === ITEMS.length
-    && skeletons().length === 0 && status?.isConnected && status.textContent === '')
+  check('loaded list: rows replace the spinner and clear the loading status', firstRows.length === ITEMS.length
+    && spinner && !spinner.isConnected && status?.isConnected && status.textContent === '')
+  const belowFilters = [...s.host.firstElementChild.children].slice(2)
+  check('loaded list: the same filters stay under the title, ahead of the confirmed counts and gate status',
+    filters.every(el => s.host.firstElementChild.children[1]?.contains(el))
+    && belowFilters[0]?.textContent === 'memory 3 · skills 0' && belowFilters[1]?.textContent === 'write_approval: memory on · skills on')
 
   request = deferred()
   let poll
@@ -994,8 +1002,22 @@ async function touchHold(el) {
   await settle()
   check('background list refresh: keeps the same rows and does not show loading feedback', s.state.listReads === 2
     && JSON.stringify(rows(s.host).map(el => el.dataset.wrRow)) === JSON.stringify(firstRows.map(el => el.dataset.wrRow))
-    && firstRows.every(el => el.isConnected) && !skeletons().length && !s.host.textContent.includes('Loading pending writes…'))
+    && firstRows.every(el => el.isConnected) && s.host.textContent.includes('memory 3 · skills 0') && !s.host.textContent.includes('Loading pending writes…'))
   await act(async () => { request.resolve(); await poll })
+  await act(async () => s.root.unmount())
+}
+
+{
+  const request = deferred()
+  const s = await mountPane({ items: [], beforeList: () => request.promise })
+  await clickEl(button('Skills'))
+  check('loading an uncached list: changing the filter starts its own request',
+    s.state.listPaths.at(-1) === '/pending?kind=skills&page=1' && s.host.textContent.includes('Loading pending writes…'))
+  await act(async () => request.resolve())
+  await settle()
+  check('confirmed empty list: shows real zeros and the empty state, not the loader or Select',
+    s.host.textContent.includes('memory 0 · skills 0') && s.host.textContent.includes('No pending writes in this profile.')
+    && !s.host.textContent.includes('Loading pending writes…') && !button('Select'))
   await act(async () => s.root.unmount())
 }
 
@@ -1042,24 +1064,24 @@ async function touchHold(el) {
   await act(async () => s.root.unmount())
 }
 
-// ---- 29. older SDKs may omit either named export ----
-for (const absent of ['Skeleton', 'GlyphSpinner']) {
-  const { default: loadedPlugin } = await loadPluginCopy(`plugin-without-${absent}.mjs`, { sdk: 'sdk-radix.mjs', omitSdk: [absent] })
+// ---- 29. older SDKs may omit GlyphSpinner ----
+{
+  const { default: loadedPlugin } = await loadPluginCopy('plugin-without-GlyphSpinner.mjs', { sdk: 'sdk-radix.mjs', omitSdk: ['GlyphSpinner'] })
   const pendingList = deferred()
   const pendingPreview = deferred()
   const s = await mountPane({ loadedPlugin, beforeList: () => pendingList.promise, previewOf: () => pendingPreview.promise })
   const hasStatus = (root, message) => [...root.querySelectorAll('[role="status"]')].some(el => el.textContent === message && !el.closest('[aria-hidden="true"]'))
   const hasVisibleText = (root, message) => [...root.querySelectorAll('[aria-hidden="true"]')].some(el => el.textContent === message)
-  check(`SDK without ${absent}: list loading still has visible text and a status`, hasStatus(s.host, 'Loading pending writes…')
-    && hasVisibleText(s.host, 'Loading pending writes…') && Boolean(s.host.querySelector('[data-slot="skeleton"]')) === (absent !== 'Skeleton'))
+  check('SDK without GlyphSpinner: list loading still has visible text and a status', hasStatus(s.host, 'Loading pending writes…')
+    && hasVisibleText(s.host, 'Loading pending writes…') && !s.host.querySelector('[role="status"][aria-label="Loading"], [data-slot="skeleton"]'))
 
   await act(async () => { pendingList.resolve() })
   await settle()
   await openRow(rows(s.host)[0])
   const previewDialog = dialog()
   const previewSpinner = previewDialog.querySelector('[role="status"][aria-label="Loading"]')
-  check(`SDK without ${absent}: preview loading still has visible text and a status`, hasStatus(previewDialog, 'Loading preview…')
-    && hasVisibleText(previewDialog, 'Loading preview…') && Boolean(previewSpinner) === (absent !== 'GlyphSpinner'))
+  check('SDK without GlyphSpinner: preview loading still has visible text and a status', hasStatus(previewDialog, 'Loading preview…')
+    && hasVisibleText(previewDialog, 'Loading preview…') && !previewSpinner)
   await act(async () => s.root.unmount())
 }
 

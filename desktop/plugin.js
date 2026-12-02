@@ -4,7 +4,7 @@ import * as sdk from '@hermes/plugin-sdk'
 import { useEffect, useRef, useState } from 'react'
 import { Fragment, jsx, jsxs } from 'react/jsx-runtime'
 
-const { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, GlyphSpinner, Skeleton, KEYBINDS_AREA, PALETTE_AREA, PANES_AREA, STATUSBAR_AREAS, gatewayActivationEpoch, host, useGatewayActivationEpoch, useQuery, useQueryClient, useValue } = sdk
+const { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, GlyphSpinner, KEYBINDS_AREA, PALETTE_AREA, PANES_AREA, STATUSBAR_AREAS, gatewayActivationEpoch, host, useGatewayActivationEpoch, useQuery, useQueryClient, useValue } = sdk
 
 const PLUGIN = 'lesson-review'
 const PANE_ID = `${PLUGIN}:pane`
@@ -97,7 +97,7 @@ function Chip({ children, title }) {
   return jsx('span', { className: CHIP, style: { ...BORDER, ...MUTED }, title, children })
 }
 
-function LoadingStatus({ text, spinner = false }) {
+function LoadingStatus({ text, spinner = false, centered = false }) {
   const [announce, setAnnounce] = useState(false)
   // Mount an empty live region before announcing the first load.
   useEffect(() => { setAnnounce(true) }, [])
@@ -106,7 +106,7 @@ function LoadingStatus({ text, spinner = false }) {
       jsx('span', { role: 'status', className: 'sr-only', children: announce ? text : '' }),
       text ? jsxs('div', {
         'aria-hidden': 'true',
-        className: 'flex items-center gap-1.5 text-[0.75rem]',
+        className: `flex items-center gap-1.5 text-[0.75rem]${centered ? ' flex-col py-2 text-center' : ''}`,
         style: MUTED,
         children: [spinner && GlyphSpinner ? jsx(GlyphSpinner, {}) : null, text]
       }) : null
@@ -893,23 +893,6 @@ const itemKey = item => `${item.kind}:${item.id}`
 const BULK_HALT = new Set([null, 401, 403, 502, 503, 504])
 const MOVED = 'The list is out of date: Hermes now answers for another profile. Nothing more was rejected.'
 
-function PendingSkeletons() {
-  if (!Skeleton) return null
-  return jsx('div', {
-    'aria-hidden': 'true',
-    className: 'flex flex-col gap-1',
-    children: ['75%', '60%', '85%'].map(width => jsxs('div', {
-      className: 'flex flex-col gap-1 rounded p-2',
-      style: BORDER,
-      children: [
-        jsx(Skeleton, { style: { width: '40%', height: '1rem' } }),
-        jsx(Skeleton, { style: { width, height: '0.625rem' } }),
-        jsx(Skeleton, { style: { width: '55%', height: '0.625rem' } })
-      ]
-    }, width))
-  })
-}
-
 // Bulk rejection is the one multi-item action that needs no diff reading: every selected row is previewed
 // fresh for its `expect` token, then rejected one by one. Approve stays inside ReviewDialog so no proposal
 // is ever written without showing its full content and diff first. The fresh `expect` pins the record as it
@@ -1124,7 +1107,7 @@ function ScopedPane({ ctx, profile, activation, connectionId }) {
     ;(target || pane).focus()
   }
 
-  let body
+  let body = null
   if (failed) {
     body = jsxs('div', {
       className: 'flex flex-col items-start gap-2 text-[0.75rem]',
@@ -1139,11 +1122,9 @@ function ScopedPane({ ctx, profile, activation, connectionId }) {
         })
       ]
     })
-  } else if (loading) {
-    body = jsx(PendingSkeletons, {})
-  } else if (items.length === 0) {
+  } else if (!loading && items.length === 0) {
     body = jsx('div', { className: 'text-[0.75rem]', style: MUTED, children: 'No pending writes in this profile.' })
-  } else {
+  } else if (!loading) {
     body = jsx('div', {
       className: 'flex flex-col gap-1',
       onKeyDown: event => {
@@ -1230,15 +1211,6 @@ function ScopedPane({ ctx, profile, activation, connectionId }) {
           jsx(Chip, { title: 'Profile this pane reads', children: profile || 'default' })
         ]
       }),
-      data
-        ? jsx('div', {
-          className: 'text-[0.6875rem]',
-          style: MUTED,
-          children: `memory ${data.counts.memory} · skills ${data.counts.skills}`
-        })
-        : null,
-      data ? jsx(Gates, { gates: data.gates }) : null,
-      needsReview ? jsx(NeedsReviewBanner, { counts: needsReview, conn }) : null,
       jsxs('div', {
         className: 'flex items-center gap-1',
         children: [
@@ -1266,6 +1238,15 @@ function ScopedPane({ ctx, profile, activation, connectionId }) {
             : null
         ].filter(Boolean)
       }),
+      data
+        ? jsx('div', {
+          className: 'text-[0.6875rem]',
+          style: MUTED,
+          children: `memory ${data.counts.memory} · skills ${data.counts.skills}`
+        })
+        : null,
+      data ? jsx(Gates, { gates: data.gates }) : null,
+      needsReview ? jsx(NeedsReviewBanner, { counts: needsReview, conn }) : null,
       selecting && (bulkBusy || (!failed && !loading))
         ? jsx(BulkBar, {
           pageCount: pageKeys.length,
@@ -1278,7 +1259,7 @@ function ScopedPane({ ctx, profile, activation, connectionId }) {
           onDone: exitSelecting
         }, 'bulk-bar')
         : null,
-      jsx(LoadingStatus, { text: loading ? 'Loading pending writes…' : '' }, 'list-loading'),
+      jsx(LoadingStatus, { text: loading ? 'Loading pending writes…' : '', spinner: true, centered: true }, 'list-loading'),
       body,
       data && data.total > data.page_size
         ? jsx(Pager, { data, disabled: bulkBusy, setPage: p => { if (!bulkBusy) { setChecked([]); setPage(p) } } })
