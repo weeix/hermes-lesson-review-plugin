@@ -783,23 +783,52 @@ function NeedsReviewBanner({ counts, conn }) {
   })
 }
 
+const currentConnectionId = () => host.state.connectionId?.get?.() ?? null
+const canScopeWebappReview = () => (globalThis.window?.__HERMES_UI_SURFACE__ === 'webapp' || globalThis.window?.__HERMES_AUTH_REQUIRED__ === true)
+  && Boolean(host.state.focusedStoredSessionId && host.state.focusedSessionOwner)
+
+function focusedLocalProfile(connectionId, storedSessionId, owner) {
+  // Only review local chats because the profile query can't choose a gateway.
+  return connectionId === 'local' && storedSessionId && owner?.connectionId === connectionId ? owner.profile : null
+}
+
+function withReviewProfile(ctx, conn) {
+  if (!canScopeWebappReview()) return ctx
+  return {
+    ...ctx,
+    async rest(path, options) {
+      if (!conn.profile || !isConnection(conn)) throw new Error('The review target changed.')
+      const separator = path.includes('?') ? '&' : '?'
+      return ctx.rest(`${path}${separator}profile=${encodeURIComponent(conn.profile)}`, options)
+    }
+  }
+}
+
 // What every query is keyed by: the profile, the gateway activation and the connection (registry source).
 // A change of any is a new connection. The epoch alone is not enough: Desktop bumps it when a switch
 // starts, before the route moves, so two gateways serving the same profile name can share an epoch.
 function useConnection() {
-  const connectionAtom = host.state.connectionId
-  return {
-    profile: useValue(host.state.profile),
-    activation: useGatewayActivationEpoch(),
-    connectionId: connectionAtom ? (useValue(connectionAtom) ?? null) : null
-  }
+  const { connectionId: connectionAtom, focusedStoredSessionId, focusedSessionOwner } = host.state
+  const gatewayProfile = useValue(host.state.profile)
+  const activation = useGatewayActivationEpoch()
+  const connectionId = connectionAtom ? useValue(connectionAtom) ?? null : null
+  const profile = canScopeWebappReview()
+    ? focusedLocalProfile(connectionId, useValue(focusedStoredSessionId), useValue(focusedSessionOwner))
+    : gatewayProfile
+  return { profile, activation, connectionId }
 }
 
-const currentConnectionId = () => host.state.connectionId?.get?.() ?? null
+function currentReviewTarget() {
+  const connectionId = currentConnectionId()
+  const profile = canScopeWebappReview()
+    ? focusedLocalProfile(connectionId, host.state.focusedStoredSessionId.get(), host.state.focusedSessionOwner.get())
+    : host.state.profile.get()
+  return { profile, activation: gatewayActivationEpoch(), connectionId }
+}
 
 function isConnection({ profile, activation, connectionId }) {
-  return host.state.profile.get() === profile && gatewayActivationEpoch() === activation
-    && currentConnectionId() === connectionId
+  const current = currentReviewTarget()
+  return current.profile === profile && current.activation === activation && current.connectionId === connectionId
 }
 
 function usePaneVisible() {
@@ -817,7 +846,7 @@ const pushTimers = new Map()
 function usePendingPushSync({ profile, activation, connectionId }) {
   const queryClient = useQueryClient()
   useEffect(() => {
-    if (typeof host.onEvent !== 'function') return undefined
+    if (!profile || typeof host.onEvent !== 'function') return undefined
     const conn = { profile, activation, connectionId }
     const queryKey = pendingKey(conn)
     const key = JSON.stringify(queryKey)
@@ -844,9 +873,7 @@ function usePendingPushSync({ profile, activation, connectionId }) {
 // the pending lists last mounted with (Desktop has one per window), and act only on the current connection.
 let appQueryClient = null
 
-const currentPendingKey = () => pendingKey({
-  profile: host.state.profile.get(), activation: gatewayActivationEpoch(), connectionId: currentConnectionId()
-})
+const currentPendingKey = () => pendingKey(currentReviewTarget())
 
 function showPane() {
   host.revealPane(PANE_ID)
@@ -873,6 +900,7 @@ function usePendingList(ctx, conn, filter, page = 1) {
   usePendingPushSync(conn)
   const list = useQuery({
     queryKey: [...pendingKey(conn), filter, page],
+    enabled: Boolean(conn.profile),
     queryFn: () => ctx.rest(`/pending?kind=${filter}&page=${page}`),
     refetchInterval: paneVisible ? VISIBLE_POLL_MS : HIDDEN_POLL_MS,
     retry: retryOnce
@@ -882,8 +910,15 @@ function usePendingList(ctx, conn, filter, page = 1) {
 }
 
 function PendingPane({ ctx }) {
-  const { profile, activation, connectionId } = useConnection()
-  return jsx(ScopedPane, { ctx, profile, activation, connectionId }, JSON.stringify([profile, activation, connectionId]))
+  const conn = useConnection()
+  if (!conn.profile) {
+    return jsx('div', {
+      className: 'p-3 text-sm',
+      role: 'status',
+      children: 'Open a chat on this device to review pending writes.'
+    })
+  }
+  return jsx(ScopedPane, { ...conn, ctx: withReviewProfile(ctx, conn) }, JSON.stringify(pendingKey(conn)))
 }
 
 const itemKey = item => `${item.kind}:${item.id}`
@@ -1295,7 +1330,8 @@ function Pager({ data, disabled = false, setPage }) {
 // The SDK can reveal a pane but not hide it, so this is not a toggle.
 // Use the host's status-bar button classes so the styles are already compiled.
 function PendingBadge({ ctx }) {
-  const { failed, data } = usePendingList(ctx, useConnection(), 'all')
+  const conn = useConnection()
+  const { failed, data } = usePendingList(withReviewProfile(ctx, conn), conn, 'all')
   const children = data ? `pending writes: ${data.counts.total}` : 'pending writes: –'
   if (typeof host.revealPane !== 'function') {
     return jsx('span', {
