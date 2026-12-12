@@ -23,6 +23,8 @@ Restart that backend (`hermes gateway restart` if managed as a gateway service).
 
 Set `memory.write_approval` or `skills.write_approval` to `true` in the profile whose pending writes you want to review. These settings control what gets staged; turning them off does not clear the queue.
 
+In the Webapp, choose **Review profile** to check another local queue without leaving the chat. The pane follows the focused chat again when you move to another.
+
 ## Read-only review
 
 Set `allow_decisions` to `false` in **Settings → Plugins**, or put the following in the profile's `config.yaml`:

@@ -15,12 +15,26 @@ export const PALETTE_AREA = 'palette'
 export const PANES_AREA = 'panes'
 export const STATUSBAR_AREAS = { right: 'statusBar.right' }
 
+export function atom(value) {
+  const listeners = new Set()
+  return {
+    get: () => value,
+    listen: listener => { listeners.add(listener); return () => listeners.delete(listener) },
+    set(next) {
+      if (Object.is(value, next)) return
+      value = next
+      for (const listener of listeners) listener(next)
+    }
+  }
+}
+
 export const host = {
+  async profileRoutes() { return globalThis.__WR_ROUTES__ || [] },
   state: {
     profile: { get: () => globalThis.__WR_PROFILE__ },
     connectionId: { get: () => globalThis.__WR_CONNECTION__ ?? 'local' },
     focusedSessionId: { get: () => globalThis.__WR_SESSION_ID__ ?? null },
-    focusedStoredSessionId: { get: () => globalThis.__WR_STORED_SESSION_ID__ ?? null },
+    focusedStoredSessionId: atom(null),
     focusedSessionProfile: { get: () => globalThis.__WR_SESSION_PROFILE__ ?? globalThis.__WR_PROFILE__ },
     // `__WR_SESSION_OWNER__`: an owner object, or null for unknown; unset = this connection and profile.
     focusedSessionOwner: {

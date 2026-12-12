@@ -8,6 +8,7 @@ const { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTi
 
 const PLUGIN = 'lesson-review'
 const PANE_ID = `${PLUGIN}:pane`
+const $manualReviewProfile = sdk.atom?.(null)
 const pendingKey = ({ profile, activation, connectionId }) => [PLUGIN, 'pending', profile, activation, connectionId]
 
 const pendingPath = ({ kind, id }) => `/pending/${kind}/${id}`
@@ -792,6 +793,14 @@ function focusedLocalProfile(connectionId, storedSessionId, owner) {
   return connectionId === 'local' && storedSessionId && owner?.connectionId === connectionId ? owner.profile : null
 }
 
+function webappReviewTarget(connectionId, activation, storedSessionId, owner, choice) {
+  const focusedProfile = focusedLocalProfile(connectionId, storedSessionId, owner)
+  const chatKey = JSON.stringify([storedSessionId, owner?.connectionId, owner?.profile])
+  const choiceApplies = connectionId === 'local' && choice?.chatKey === chatKey && choice.activation === activation
+  const overrideProfile = choiceApplies ? choice.profile : null
+  return { profile: overrideProfile || focusedProfile, chatKey, overrideProfile, focusedProfile }
+}
+
 function withReviewProfile(ctx, conn) {
   if (!canScopeWebappReview()) return ctx
   return {
@@ -812,18 +821,24 @@ function useConnection() {
   const gatewayProfile = useValue(host.state.profile)
   const activation = useGatewayActivationEpoch()
   const connectionId = connectionAtom ? useValue(connectionAtom) ?? null : null
-  const profile = canScopeWebappReview()
-    ? focusedLocalProfile(connectionId, useValue(focusedStoredSessionId), useValue(focusedSessionOwner))
-    : gatewayProfile
-  return { profile, activation, connectionId }
+  const scoped = canScopeWebappReview()
+  const choice = scoped && $manualReviewProfile ? useValue($manualReviewProfile) : null
+  const target = scoped
+    ? webappReviewTarget(connectionId, activation, useValue(focusedStoredSessionId), useValue(focusedSessionOwner), choice)
+    : { profile: gatewayProfile }
+  useEffect(() => {
+    if (choice && !target.overrideProfile && $manualReviewProfile.get() === choice) $manualReviewProfile.set(null)
+  }, [choice, target.overrideProfile])
+  return { ...target, activation, connectionId }
 }
 
 function currentReviewTarget() {
   const connectionId = currentConnectionId()
-  const profile = canScopeWebappReview()
-    ? focusedLocalProfile(connectionId, host.state.focusedStoredSessionId.get(), host.state.focusedSessionOwner.get())
-    : host.state.profile.get()
-  return { profile, activation: gatewayActivationEpoch(), connectionId }
+  const activation = gatewayActivationEpoch()
+  const target = canScopeWebappReview()
+    ? webappReviewTarget(connectionId, activation, host.state.focusedStoredSessionId.get(), host.state.focusedSessionOwner.get(), $manualReviewProfile?.get())
+    : { profile: host.state.profile.get() }
+  return { ...target, activation, connectionId }
 }
 
 function isConnection({ profile, activation, connectionId }) {
@@ -909,16 +924,63 @@ function usePendingList(ctx, conn, filter, page = 1) {
   return { list, failed, data: failed || list.isPending ? undefined : list.data }
 }
 
+function ProfilePicker({ conn }) {
+  const routes = useQuery({
+    queryKey: [PLUGIN, 'review-profiles', conn.connectionId, conn.activation],
+    queryFn: () => host.profileRoutes(),
+    staleTime: 30_000,
+    retry: retryOnce
+  })
+  const profiles = [...new Set((routes.data || [])
+    .filter(r => r.mode === 'local' && r.connectionId === conn.connectionId && r.profile === r.targetProfile)
+    .map(r => r.profile).filter(Boolean))].sort()
+  return jsxs('div', {
+    className: 'flex min-w-0 items-center gap-1',
+    children: [
+      jsxs('select', {
+        'aria-label': 'Review profile',
+        title: 'Profile this pane reads. Follows the focused chat; pick another to look at it instead.',
+        className: CHIP + ' max-w-40 cursor-pointer truncate',
+        style: { ...BORDER, ...MUTED, background: 'transparent' },
+        value: conn.profile || '',
+        onChange: event => {
+          const profile = event.target.value
+          if (!profile || !profiles.includes(profile) || !isConnection(conn) || currentReviewTarget().chatKey !== conn.chatKey) return
+          $manualReviewProfile.set(profile === conn.focusedProfile ? null : { profile, activation: conn.activation, chatKey: conn.chatKey })
+        },
+        children: [
+          conn.profile ? null : jsx('option', { value: '', disabled: true, children: 'Choose review profile' }, 'none'),
+          // Keep the current profile visible even if the profile list doesn't load.
+          conn.profile && !profiles.includes(conn.profile) ? jsx('option', { value: conn.profile, children: conn.profile }, 'current') : null,
+          ...profiles.map(profile => jsx('option', { value: profile, children: profile }, profile))
+        ].filter(Boolean)
+      }),
+      routes.isError ? jsx(Button, { variant: 'ghost', onClick: () => routes.refetch(), children: 'Retry' }) : null
+    ]
+  })
+}
+
 function PendingPane({ ctx }) {
   const conn = useConnection()
+  const profilePicker = canScopeWebappReview() && conn.connectionId === 'local' && $manualReviewProfile
+    && typeof host.profileRoutes === 'function' ? jsx(ProfilePicker, { conn }) : null
   if (!conn.profile) {
-    return jsx('div', {
-      className: 'p-3 text-sm',
-      role: 'status',
-      children: 'Open a chat on this device to review pending writes.'
+    return jsxs('div', {
+      className: 'flex flex-col gap-2 p-3 text-sm',
+      children: [
+        jsxs('div', {
+          className: 'flex items-baseline justify-between gap-2',
+          children: [jsx('div', { className: 'font-medium', children: 'Lesson review' }), profilePicker]
+        }),
+        jsx('div', {
+          role: 'status',
+          children: profilePicker ? 'Open a chat on this device or choose a review profile.'
+            : 'Open a chat on this device to review pending writes.'
+        })
+      ]
     })
   }
-  return jsx(ScopedPane, { ...conn, ctx: withReviewProfile(ctx, conn) }, JSON.stringify(pendingKey(conn)))
+  return jsx(ScopedPane, { ...conn, ctx: withReviewProfile(ctx, conn), profilePicker }, JSON.stringify(pendingKey(conn)))
 }
 
 const itemKey = item => `${item.kind}:${item.id}`
@@ -1037,7 +1099,7 @@ function BulkBar({ pageCount, checkedCount, allChecked, progress, decisionsOff, 
   })
 }
 
-function ScopedPane({ ctx, profile, activation, connectionId }) {
+function ScopedPane({ ctx, profile, activation, connectionId, profilePicker }) {
   const [filter, setFilter] = useState('all')
   const [page, setPage] = useState(1)
   const [selected, setSelected] = useState(null)
@@ -1243,7 +1305,7 @@ function ScopedPane({ ctx, profile, activation, connectionId }) {
         className: 'flex items-baseline justify-between gap-2',
         children: [
           jsx('div', { className: 'font-medium', children: 'Lesson review' }),
-          jsx(Chip, { title: 'Profile this pane reads', children: profile || 'default' })
+          profilePicker || jsx(Chip, { title: 'Profile this pane reads', children: profile || 'default' })
         ]
       }),
       jsxs('div', {
@@ -1358,6 +1420,9 @@ export default {
   name: PLUGIN,
   defaultEnabled: false,
   register(ctx) {
+    if (canScopeWebappReview() && $manualReviewProfile && typeof host.state.focusedStoredSessionId.listen === 'function') {
+      ctx.onDispose(host.state.focusedStoredSessionId.listen(() => $manualReviewProfile.set(null)))
+    }
     ctx.register({
       id: 'pane',
       area: PANES_AREA,
