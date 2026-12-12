@@ -33,7 +33,9 @@ const applied = id => ({ id, subsystem: 'memory', status: 'applied' })
 // `wrap(paneElement)` places the pane inside host markup.
 async function mountPane({ writeClipboard = async () => true, decide = applied, items = ITEMS, listError = null, decisionsEnabled = true, previewOf = null,
   needsReview = NO_REVIEW, sessionId = null, storedSessionId = null, sessionProfile = undefined, sessionOwner = undefined, draft = '', setDraftOk = true,
-  withBadge = false, withPane = true, wrap = null, beforeList = null, loadedPlugin = plugin } = {}) {
+  withBadge = false, withPane = true, wrap = null, beforeList = null, loadedPlugin = plugin, webapp = false, scopedRest = null } = {}) {
+  window.__HERMES_UI_SURFACE__ = webapp === true ? 'webapp' : undefined
+  window.__HERMES_AUTH_REQUIRED__ = webapp === 'auth' ? true : undefined
   globalThis.__WR_PROFILE__ = 'default'
   globalThis.__WR_ACTIVATION__ = 1
   globalThis.__WR_CONNECTION__ = 'local'
@@ -52,6 +54,7 @@ async function mountPane({ writeClipboard = async () => true, decide = applied, 
   const ctx = {
     os: writeClipboard ? { writeClipboard: text => { state.copies.push(text); return writeClipboard(text) } } : undefined,
     rest(path, init) {
+      if (scopedRest) return Promise.resolve(scopedRest(new URL(path, 'https://fixture.example'), init))
       if (init?.method === 'POST') {
         state.posts.push(path)
         state.postBodies.push(init.body)
@@ -1082,6 +1085,62 @@ async function touchHold(el) {
   const previewSpinner = previewDialog.querySelector('[role="status"][aria-label="Loading"]')
   check('SDK without GlyphSpinner: preview loading still has visible text and a status', hasStatus(previewDialog, 'Loading preview…')
     && hasVisibleText(previewDialog, 'Loading preview…') && !previewSpinner)
+  await act(async () => s.root.unmount())
+}
+
+for (const [label, webapp] of [['Webapp', true], ['Login-gated Webapp', 'auth']]) {
+  const firstPreview = deferred()
+  const posts = []
+  const listProfiles = []
+  const s = await mountPane({ webapp, withBadge: true, storedSessionId: 'default-chat',
+    scopedRest(url, init) {
+      const profile = url.searchParams.get('profile') || 'default'
+      if (url.pathname === '/pending') {
+        listProfiles.push(profile)
+        const items = profile === 'harambe' ? ITEMS.slice(0, 1) : ITEMS
+        return { ...listOf(items.map(item => ({ ...item, action: profile }))), scope: profile }
+      }
+      if (init?.method === 'POST') {
+        posts.push({ profile, expect: init.body.expect })
+        return applied(ITEMS[0].id)
+      }
+      const rec = preview(ITEMS[0].id)
+      return profile === 'default' ? firstPreview.promise : { ...rec, expect: { ...rec.expect, profile } }
+    }
+  })
+  await openRow(rows(s.host)[0])
+  check(`${label}: default preview is still loading before changing chat`, dialog()?.textContent.includes('Loading preview…'))
+  globalThis.__WR_STORED_SESSION_ID__ = 'harambe-chat'
+  globalThis.__WR_SESSION_OWNER__ = { connectionId: 'local', profile: 'harambe' }
+  const readsBeforeSwitch = listProfiles.length
+  await act(async () => { await s.client.refetchQueries({ queryKey: ['lesson-review', 'pending', 'default'] }) })
+  check(`${label}: a queued poll does not read the old profile after focus moves`, !listProfiles.slice(readsBeforeSwitch).includes('default'))
+  await s.render()
+  await settle()
+  check(`${label}: Harambe chat shows its own queue and count`, rows(s.host).length === 1
+    && rows(s.host)[0].textContent.includes('harambe') && s.host.querySelector('[data-wr-badge]')?.textContent === 'pending writes: 1')
+  await act(async () => firstPreview.resolve(preview(ITEMS[0].id)))
+  await settle()
+  check(`${label}: the late default preview is not open in Harambe`, !dialog())
+  if (!dialog() && rows(s.host).length === 1) {
+    await openRow(rows(s.host)[0])
+    if (usable(button('Approve'))) await clickEl(button('Approve'))
+  }
+  check(`${label}: approving a colliding ID sends Harambe's preview to Harambe`, posts.length === 1
+    && posts[0].profile === 'harambe' && posts[0].expect.profile === 'harambe', JSON.stringify(posts))
+  await act(async () => s.root.unmount())
+}
+
+for (const { label, storedSessionId, sessionOwner } of [
+  { label: 'an unsent chat' },
+  { label: 'a chat on another gateway', storedSessionId: 'remote-chat', sessionOwner: { connectionId: 'remote', profile: 'harambe' } }
+]) {
+  const requests = []
+  const s = await mountPane({ webapp: true, withBadge: true, storedSessionId, sessionOwner,
+    scopedRest(url) { requests.push(url.pathname); return listOf(ITEMS) }
+  })
+  check(`Webapp: ${label} does not read the server's queue`, requests.length === 0 && rows(s.host).length === 0
+    && s.host.querySelector('[data-wr-badge]')?.textContent === 'pending writes: –')
   await act(async () => s.root.unmount())
 }
 
