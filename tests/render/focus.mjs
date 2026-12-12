@@ -1,5 +1,6 @@
 // Use real Radix focus and dismissal handling; a static render cannot exercise either.
 import { checker, decisionsDisabledError, deferred, httpError, loadPluginCopy, memoryPreview, setupDom } from './harness.mjs'
+import { host as testHost } from './sdk-stub.mjs'
 
 const w = await setupDom()
 const plugin = (await loadPluginCopy('plugin-radix.mjs', { sdk: 'sdk-radix.mjs' })).default
@@ -33,16 +34,17 @@ const applied = id => ({ id, subsystem: 'memory', status: 'applied' })
 // `wrap(paneElement)` places the pane inside host markup.
 async function mountPane({ writeClipboard = async () => true, decide = applied, items = ITEMS, listError = null, decisionsEnabled = true, previewOf = null,
   needsReview = NO_REVIEW, sessionId = null, storedSessionId = null, sessionProfile = undefined, sessionOwner = undefined, draft = '', setDraftOk = true,
-  withBadge = false, withPane = true, wrap = null, beforeList = null, loadedPlugin = plugin, webapp = false, scopedRest = null } = {}) {
+  withBadge = false, withPane = true, wrap = null, beforeList = null, loadedPlugin = plugin, webapp = false, scopedRest = null, routes = [] } = {}) {
   window.__HERMES_UI_SURFACE__ = webapp === true ? 'webapp' : undefined
   window.__HERMES_AUTH_REQUIRED__ = webapp === 'auth' ? true : undefined
+  globalThis.__WR_ROUTES__ = routes
   globalThis.__WR_PROFILE__ = 'default'
   globalThis.__WR_ACTIVATION__ = 1
   globalThis.__WR_CONNECTION__ = 'local'
   globalThis.__WR_SESSION_OWNER__ = sessionOwner
   globalThis.__WR_ON_GET_DRAFT__ = null
   globalThis.__WR_SESSION_ID__ = sessionId
-  globalThis.__WR_STORED_SESSION_ID__ = storedSessionId
+  testHost.state.focusedStoredSessionId.set(storedSessionId)
   globalThis.__WR_SESSION_PROFILE__ = sessionProfile
   globalThis.__WR_DRAFT__ = draft
   globalThis.__WR_SET_DRAFT_OK__ = setDraftOk
@@ -78,7 +80,8 @@ async function mountPane({ writeClipboard = async () => true, decide = applied, 
     }
   }
   const contributions = []
-  loadedPlugin.register({ ...ctx, register: c => contributions.push(c) })
+  const disposers = []
+  loadedPlugin.register({ ...ctx, register: c => contributions.push(c), onDispose: fn => disposers.push(fn) })
   const pane = contributions.find(c => c.area === 'panes')
   const client = new QueryClient({ defaultOptions: { queries: { refetchOnWindowFocus: false, staleTime: 60_000 } } })
   const host = document.createElement('div')
@@ -90,7 +93,8 @@ async function mountPane({ writeClipboard = async () => true, decide = applied, 
   const render = () => act(async () => { root.render(React.createElement(QueryClientProvider, { client }, tree())) })
   await render()
   await settle()
-  return { host, root, state, client, render }
+  const dispose = () => act(async () => { root.unmount(); disposers.forEach(fn => fn()) })
+  return { host, root, state, client, render, dispose }
 }
 async function pollList(s) {
   await act(async () => { await s.client.refetchQueries({ queryKey: ['lesson-review', 'pending'] }) })
@@ -1110,10 +1114,12 @@ for (const [label, webapp] of [['Webapp', true], ['Login-gated Webapp', 'auth']]
   })
   await openRow(rows(s.host)[0])
   check(`${label}: default preview is still loading before changing chat`, dialog()?.textContent.includes('Loading preview…'))
-  globalThis.__WR_STORED_SESSION_ID__ = 'harambe-chat'
-  globalThis.__WR_SESSION_OWNER__ = { connectionId: 'local', profile: 'harambe' }
   const readsBeforeSwitch = listProfiles.length
-  await act(async () => { await s.client.refetchQueries({ queryKey: ['lesson-review', 'pending', 'default'] }) })
+  await act(async () => {
+    globalThis.__WR_SESSION_OWNER__ = { connectionId: 'local', profile: 'harambe' }
+    testHost.state.focusedStoredSessionId.set('harambe-chat')
+    await s.client.refetchQueries({ queryKey: ['lesson-review', 'pending', 'default'] })
+  })
   check(`${label}: a queued poll does not read the old profile after focus moves`, !listProfiles.slice(readsBeforeSwitch).includes('default'))
   await s.render()
   await settle()
@@ -1128,7 +1134,7 @@ for (const [label, webapp] of [['Webapp', true], ['Login-gated Webapp', 'auth']]
   }
   check(`${label}: approving a colliding ID sends Harambe's preview to Harambe`, posts.length === 1
     && posts[0].profile === 'harambe' && posts[0].expect.profile === 'harambe', JSON.stringify(posts))
-  await act(async () => s.root.unmount())
+  await s.dispose()
 }
 
 for (const { label, storedSessionId, sessionOwner } of [
@@ -1141,7 +1147,53 @@ for (const { label, storedSessionId, sessionOwner } of [
   })
   check(`Webapp: ${label} does not read the server's queue`, requests.length === 0 && rows(s.host).length === 0
     && s.host.querySelector('[data-wr-badge]')?.textContent === 'pending writes: –')
-  await act(async () => s.root.unmount())
+  await s.dispose()
+}
+
+{
+  const s = await mountPane({ webapp: true, withBadge: true,
+    routes: [
+      { connectionId: 'local', mode: 'local', profile: 'default', targetProfile: 'default' },
+      { connectionId: 'local', mode: 'local', profile: 'harambe', targetProfile: 'harambe' },
+      { connectionId: 'remote', mode: 'remote', profile: 'remote-only', targetProfile: 'default' }
+    ],
+    scopedRest(url) {
+      const profile = url.searchParams.get('profile')
+      return { ...listOf(ITEMS.slice(0, 1).map(item => ({ ...item, action: profile }))), scope: profile }
+    }
+  })
+  const picker = () => s.host.querySelector('select[aria-label="Review profile"]')
+  const pickHarambe = async () => {
+    const select = picker()
+    if (!select) return
+    await act(async () => { select.value = 'harambe'; select.dispatchEvent(new w.Event('change', { bubbles: true })) })
+    await settle()
+  }
+  const draftPicker = picker()
+  check('Webapp picker lists only profiles on this device', draftPicker && [...draftPicker.options].map(o => o.value).join(',') === ',default,harambe')
+  await pickHarambe()
+  check('Webapp picker switches the queue and badge', rows(s.host)[0]?.textContent.includes('harambe')
+    && s.host.querySelector('[data-wr-badge]')?.textContent === 'pending writes: 1')
+  check('Webapp picker replaces the profile chip in the title row', picker()?.value === 'harambe'
+    && picker().parentElement.previousElementSibling?.textContent === 'Lesson review'
+    && !s.host.querySelector('span[title="Profile this pane reads"]'))
+  await act(async () => {
+    globalThis.__WR_SESSION_OWNER__ = { connectionId: 'local', profile: 'default' }
+    testHost.state.focusedStoredSessionId.set('default-chat')
+  })
+  await settle()
+  check('Webapp picker follows a different chat instead of keeping the manual choice', picker()?.value === 'default'
+    && rows(s.host)[0]?.textContent.includes('default'))
+  await pickHarambe()
+  const hadOverride = picker()?.value === 'harambe'
+  await act(async () => {
+    testHost.state.focusedStoredSessionId.set('another-chat')
+    testHost.state.focusedStoredSessionId.set('default-chat')
+  })
+  await settle()
+  check('Webapp picker drops the override when focus leaves and returns before render', hadOverride
+    && picker()?.value === 'default' && rows(s.host)[0]?.textContent.includes('default'))
+  await s.dispose()
 }
 
 finish()
